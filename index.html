@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#111827" />
+  <title>揪團點餐 PWA</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --danger: #f87171;
+      --border: #334155;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; display: grid; gap: 14px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: grid;
+      gap: 10px;
+    }
+    h1, h2 { margin: 0; font-size: 1.1rem; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; }
+    input, select, button {
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      padding: 10px 12px;
+      font-size: 0.95rem;
+    }
+    input, select {
+      background: #0f172a;
+      color: var(--text);
+      flex: 1 1 150px;
+    }
+    button {
+      background: var(--accent);
+      color: #0f172a;
+      font-weight: 700;
+      cursor: pointer;
+      border: none;
+    }
+    button.secondary { background: #475569; color: var(--text); }
+    button.danger { background: var(--danger); color: #0f172a; padding: 6px 10px; font-size: 0.85rem; }
+    .status { font-size: 0.9rem; color: var(--muted); }
+    .item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 10px;
+      border-radius: 8px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+    }
+    .meta { color: var(--muted); font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>揪團點餐（Supabase Realtime）</h1>
+      <div id="status" class="status">初始化中...</div>
+      <div class="row">
+        <input id="roomCode" placeholder="房間代碼（如 TEA01）" value="TEA01" />
+        <input id="storeName" placeholder="店家名稱（如 五十嵐）" value="五十嵐" />
+        <button id="joinBtn" class="secondary">進房</button>
+        <button id="createBtn">建立/更新房間</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>新增品項</h2>
+      <div class="row">
+        <input id="memberName" placeholder="你的名字（如 媽媽）" />
+        <input id="itemName" placeholder="品項（如 四季春青茶）" />
+        <input id="price" type="number" min="0" placeholder="單價" value="35" />
+        <input id="qty" type="number" min="1" placeholder="數量" value="1" />
+      </div>
+      <div class="row">
+        <label class="row" style="align-items:center;gap:4px;">
+          <input id="isDrink" type="checkbox" checked style="flex:0 0 auto;" />
+          <span>飲料</span>
+        </label>
+        <input id="sweetness" placeholder="甜度（如 微糖）" value="微糖" />
+        <input id="ice" placeholder="冰塊（如 少冰）" value="少冰" />
+        <input id="note" placeholder="備註" />
+        <button id="addBtn">送出點餐</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center;">
+        <h2 id="roomTitle">目前清單</h2>
+        <span id="summary" class="meta">0 份 / $0</span>
+      </div>
+      <div id="itemList"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+
+    const SUPABASE_URL = 'https://jkqihhfepfxgcakpavzw.supabase.co';
+    const SUPABASE_KEY = 'sb_publishable_yEjobEUfJ0Cub43fjwC6Cw_1ysgUT8t';
+    const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+    const CLIENT_ID_KEY = 'pwa_order_client_id';
+    const clientId = localStorage.getItem(CLIENT_ID_KEY) || (() => {
+      const id = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
+      localStorage.setItem(CLIENT_ID_KEY, id);
+      return id;
+    })();
+
+    const $ = (id) => document.getElementById(id);
+    let currentChannel = null;
+
+    function setStatus(msg) {
+      $('status').textContent = msg;
+    }
+
+    function currentRoomCode() {
+      return $('roomCode').value.trim().toUpperCase();
+    }
+
+    async function createOrUpdateRoom() {
+      const code = currentRoomCode();
+      const storeName = $('storeName').value.trim() || '未命名店家';
+      if (!code) return alert('請先輸入房間代碼');
+
+      const { error } = await supabase
+        .from('order_rooms')
+        .upsert({
+          code,
+          store_id: storeName.toLowerCase().replace(/\s+/g, '-'),
+          store_name: storeName,
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'code' });
+
+      if (error) {
+        setStatus(`建房失敗：${error.message}`);
+        return;
+      }
+      setStatus(`房間 ${code} 已建立/更新`);
+      await joinRoom();
+    }
+
+    async function renderItems(code) {
+      const { data, error } = await supabase
+        .from('order_items')
+        .select('*')
+        .eq('room_code', code)
+        .order('created_at', { ascending: true });
+
+      if (error) {
+        setStatus(`讀取品項失敗：${error.message}`);
+        return;
+      }
+
+      const items = data || [];
+      const totalQty = items.reduce((s, x) => s + (x.qty || 0), 0);
+      const totalPrice = items.reduce((s, x) => s + (x.price || 0) * (x.qty || 0), 0);
+      $('summary').textContent = `${totalQty} 份 / $${totalPrice}`;
+
+      const list = $('itemList');
+      list.innerHTML = '';
+      if (!items.length) {
+        list.innerHTML = '<div class="meta">目前還沒有品項</div>';
+        return;
+      }
+
+      for (const item of items) {
+        const div = document.createElement('div');
+        div.className = 'item';
+        const opt = [item.sweetness, item.ice, item.note].filter(Boolean).join('・');
+        div.innerHTML = `
+          <div>
+            <div><strong>${escapeHtml(item.member_name)}</strong>：${escapeHtml(item.item_name)} × ${item.qty}（$${item.price * item.qty}）</div>
+            <div class="meta">${opt ? escapeHtml(opt) : '無備註'}</div>
+          </div>
+          <button class="danger" data-id="${item.id}">刪除</button>
+        `;
+        div.querySelector('button').addEventListener('click', () => deleteItem(item.id));
+        list.appendChild(div);
+      }
+    }
+
+    async function joinRoom() {
+      const code = currentRoomCode();
+      if (!code) return alert('請輸入房間代碼');
+
+      const { data: room, error } = await supabase
+        .from('order_rooms')
+        .select('*')
+        .eq('code', code)
+        .maybeSingle();
+
+      if (error) {
+        setStatus(`查房失敗：${error.message}`);
+        return;
+      }
+      if (!room) {
+        $('roomTitle').textContent = `房間 ${code} 不存在`;
+        $('itemList').innerHTML = '<div class="meta">請先按「建立/更新房間」</div>';
+        setStatus('尚未進房');
+        return;
+      }
+
+      $('storeName').value = room.store_name;
+      $('roomTitle').textContent = `${room.store_name}（${room.code}）`;
+      setStatus(`已進入房間 ${room.code}，正在同步...`);
+
+      await renderItems(code);
+
+      if (currentChannel) {
+        await supabase.removeChannel(currentChannel);
+      }
+
+      currentChannel = supabase
+        .channel(`room-items-${code}`)
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'order_items',
+            filter: `room_code=eq.${code}`
+          },
+          () => renderItems(code)
+        )
+        .subscribe((status) => {
+          if (status === 'SUBSCRIBED') {
+            setStatus(`房間 ${code}｜Realtime 已連線`);
+          }
+        });
+    }
+
+    async function addItem() {
+      const code = currentRoomCode();
+      const memberName = $('memberName').value.trim();
+      const itemName = $('itemName').value.trim();
+      if (!code) return alert('請先輸入房間代碼');
+      if (!memberName || !itemName) return alert('請填寫名字與品項');
+
+      const payload = {
+        room_code: code,
+        member_name: memberName,
+        client_id: clientId,
+        item_name: itemName,
+        price: Number($('price').value) || 0,
+        qty: Math.max(1, Number($('qty').value) || 1),
+        is_drink: $('isDrink').checked,
+        sweetness: $('sweetness').value.trim(),
+        ice: $('ice').value.trim(),
+        note: $('note').value.trim()
+      };
+
+      const { error } = await supabase.from('order_items').insert(payload);
+      if (error) {
+        setStatus(`新增失敗：${error.message}`);
+        return;
+      }
+      $('itemName').value = '';
+      $('note').value = '';
+      await renderItems(code);
+    }
+
+    async function deleteItem(id) {
+      const code = currentRoomCode();
+      const { error } = await supabase.from('order_items').delete().eq('id', id);
+      if (error) {
+        setStatus(`刪除失敗：${error.message}`);
+        return;
+      }
+      await renderItems(code);
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    $('createBtn').addEventListener('click', createOrUpdateRoom);
+    $('joinBtn').addEventListener('click', joinRoom);
+    $('addBtn').addEventListener('click', addItem);
+
+    // 簡單離線殼（若需要正式 PWA 安裝，再補 manifest.webmanifest 與 sw.js）
+    setStatus('準備就緒，點「建立/更新房間」或「進房」開始測試');
+    joinRoom();
+  </script>
+</body>
+</html>
